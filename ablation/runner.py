@@ -50,9 +50,11 @@ def set_seed(seed: int) -> None:
     np.random.seed(seed)
     torch.manual_seed(seed)
     if torch.cuda.is_available():
+        torch.cuda.manual_seed(seed)
         torch.cuda.manual_seed_all(seed)
         torch.backends.cudnn.deterministic = True
         torch.backends.cudnn.benchmark = False
+    os.environ["PYTHONHASHSEED"] = str(seed)
 
 
 class DualGraphData(Data):
@@ -197,34 +199,41 @@ def compute_spatial_adj_norm(dist_edge_index, num_nodes: int, device="cpu"):
 
 
 def compute_morans_i(coords: np.ndarray, labels: np.ndarray, k: int = 10) -> float:
-    nbrs = NearestNeighbors(n_neighbors=k + 1).fit(coords)
-    _, indices = nbrs.kneighbors(coords)
-    n = len(labels)
-    unique_labels = np.unique(labels)
-    one_hot = np.zeros((n, len(unique_labels)))
-    for idx, lab in enumerate(unique_labels):
-        one_hot[labels == lab, idx] = 1.0
-
-    morans = []
-    for c in range(len(unique_labels)):
-        y = one_hot[:, c] - one_hot[:, c].mean()
-        denom = np.sum(y ** 2)
-        if denom < 1e-12:
+    coords_arr = np.asarray(coords, dtype=np.float64)
+    labels_arr = np.asarray(labels)
+    n_spots = len(labels_arr)
+    k_eff = min(k, n_spots - 1)
+    if k_eff <= 0:
+        return 0.0
+    W = kneighbors_graph(coords_arr, n_neighbors=k_eff, mode="connectivity", include_self=False)
+    W = W.maximum(W.T).tocsr()
+    W_sum = float(W.sum())
+    if W_sum <= 0.0:
+        return 0.0
+    moran_vals = []
+    for cl in np.unique(labels_arr):
+        y = (labels_arr == cl).astype(np.float64)
+        y_c = y - y.mean()
+        denom = float(np.dot(y_c, y_c))
+        if denom <= 1e-12:
             continue
-        num = 0.0
-        for i in range(n):
-            neigh = indices[i, 1:]
-            num += y[i] * np.sum(y[neigh])
-        morans.append((n / (n * k)) * (num / denom))
-    return float(np.mean(morans)) if morans else 0.0
+        num = float(y_c @ (W @ y_c))
+        moran_vals.append((n_spots / W_sum) * (num / denom))
+    return float(np.mean(moran_vals)) if moran_vals else 0.0
 
 
 def compute_pas(coords: np.ndarray, labels: np.ndarray, k: int = 10) -> float:
-    nbrs = NearestNeighbors(n_neighbors=k + 1).fit(coords)
-    _, indices = nbrs.kneighbors(coords)
-    n = len(labels)
-    abnormal = sum(1 for i in range(n) if np.sum(labels[indices[i, 1:]] != labels[i]) > (k / 2.0))
-    return float(abnormal / n)
+    coords_arr = np.asarray(coords, dtype=np.float64)
+    labels_arr = np.asarray(labels)
+    n_spots = len(labels_arr)
+    k_eff = min(k, n_spots - 1)
+    if k_eff <= 0:
+        return 0.0
+    nbrs = NearestNeighbors(n_neighbors=k_eff + 1, metric="euclidean").fit(coords_arr)
+    _, indices = nbrs.kneighbors(coords_arr)
+    neighbor_labels = labels_arr[indices[:, 1:]]
+    diff_frac = np.mean(neighbor_labels != labels_arr[:, None], axis=1)
+    return float(np.mean(diff_frac > 0.5))
 
 
 def compute_chaos(coords: np.ndarray, labels: np.ndarray) -> float:
