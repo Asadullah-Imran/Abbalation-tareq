@@ -27,6 +27,7 @@ from sklearn.metrics import (
 )
 from sklearn.metrics.pairwise import cosine_similarity
 from sklearn.neighbors import NearestNeighbors, kneighbors_graph
+from sklearn.preprocessing import StandardScaler
 from torch_geometric.data import Data
 
 from .registry import ABLATION_REGISTRY
@@ -102,31 +103,27 @@ def resolve_dataset_files(dataset_name: str) -> Tuple[str, str, str, str]:
 
 
 def _tfidf(X):
+    idf = X.shape[0] / (X.sum(axis=0) + 1e-12)
     if sp.issparse(X):
-        X = X.tocsr().astype(np.float64)
-        tf = X.multiply(1.0 / (np.asarray(X.sum(axis=1)).ravel()[:, None] + 1e-12))
-        df = np.asarray((X > 0).sum(axis=0)).ravel()
-        idf = np.log1p(X.shape[0] / (df + 1.0))
-        return tf.multiply(idf).tocsr()
-    X = np.asarray(X, dtype=np.float64)
+        tf = X.multiply(1.0 / (X.sum(axis=1) + 1e-12))
+        return sp.csr_matrix(tf.multiply(idf))
     tf = X / (X.sum(axis=1, keepdims=True) + 1e-12)
-    df = (X > 0).sum(axis=0)
-    idf = np.log1p(X.shape[0] / (df + 1.0))
     return tf * idf
 
 
 def _clr_normalize(adata_adt: ad.AnnData) -> None:
-    X = adata_adt.X.toarray() if sp.issparse(adata_adt.X) else np.asarray(adata_adt.X, dtype=np.float64)
-    X = np.log1p(np.maximum(X, 0.0))
-    mean_log = X.mean(axis=1, keepdims=True)
-    adata_adt.X = np.log1p(np.exp(X - mean_log))
+    def seurat_clr(x):
+        s = np.sum(np.log1p(x[x > 0]))
+        exp = np.exp(s / len(x)) if len(x) > 0 else 1.0
+        return np.log1p(x / (exp + 1e-12))
+
+    X = adata_adt.X.toarray() if sp.issparse(adata_adt.X) else np.array(adata_adt.X)
+    adata_adt.X = np.apply_along_axis(seurat_clr, 1, X)
 
 
 def preprocess_modality(adata_RNA, adata_omics2, dataset_name: str):
     adata_RNA = adata_RNA.copy()
     adata_omics2 = adata_omics2.copy()
-    adata_RNA.var_names_make_unique()
-    adata_omics2.var_names_make_unique()
 
     sc.pp.filter_genes(adata_RNA, min_cells=10)
     try:
@@ -135,16 +132,19 @@ def preprocess_modality(adata_RNA, adata_omics2, dataset_name: str):
         sc.pp.normalize_total(adata_RNA, target_sum=1e4)
         sc.pp.log1p(adata_RNA)
         sc.pp.highly_variable_genes(adata_RNA, flavor="seurat", n_top_genes=3000)
-        adata_RNA = adata_RNA[:, adata_RNA.var["highly_variable"]].copy()
-        RNA_expression = adata_RNA.X.toarray() if sp.issparse(adata_RNA.X) else np.array(adata_RNA.X)
-    else:
+
+    if "log1p" not in adata_RNA.uns:
         sc.pp.normalize_total(adata_RNA, target_sum=1e4)
         sc.pp.log1p(adata_RNA)
-        adata_RNA = adata_RNA[:, adata_RNA.var["highly_variable"]].copy()
-        RNA_expression = adata_RNA.X.toarray() if sp.issparse(adata_RNA.X) else np.array(adata_RNA.X)
+
+    sc.pp.scale(adata_RNA)
+    RNA_expression = adata_RNA[:, adata_RNA.var["highly_variable"]].X
+    if sp.issparse(RNA_expression):
+        RNA_expression = RNA_expression.toarray()
 
     if dataset_name.startswith("10x"):
         _clr_normalize(adata_omics2)
+        sc.pp.scale(adata_omics2)
         ADT_expression = adata_omics2.X.toarray() if sp.issparse(adata_omics2.X) else np.array(adata_omics2.X)
     else:
         adata_omics2.X = _tfidf(adata_omics2.X)
@@ -228,16 +228,20 @@ def compute_pas(coords: np.ndarray, labels: np.ndarray, k: int = 10) -> float:
 
 
 def compute_chaos(coords: np.ndarray, labels: np.ndarray) -> float:
-    coords_norm = (coords - coords.min(axis=0)) / (coords.max(axis=0) - coords.min(axis=0) + 1e-12)
+    coords_arr = np.asarray(coords, dtype=np.float64)
+    labels_arr = np.asarray(labels)
+    if len(labels_arr) <= 1:
+        return 0.0
+    coords_norm = StandardScaler().fit_transform(coords_arr)
     total_dist = 0.0
-    for lab in np.unique(labels):
-        pts = coords_norm[labels == lab]
+    for lab in np.unique(labels_arr):
+        pts = coords_norm[labels_arr == lab]
         if len(pts) <= 1:
             continue
-        nbrs = NearestNeighbors(n_neighbors=2).fit(pts)
+        nbrs = NearestNeighbors(n_neighbors=2, metric="euclidean").fit(pts)
         dists, _ = nbrs.kneighbors(pts)
         total_dist += float(np.sum(dists[:, 1]))
-    return float(total_dist / len(labels))
+    return float(total_dist / len(labels_arr))
 
 
 def train_variant_single_seed(
@@ -395,11 +399,12 @@ def run_ablation_suite(
         adata_RNA = sc.read_h5ad(rna_path)
         adata_omics2 = sc.read_h5ad(aux_path)
         anno_df = pd.read_csv(anno_path, index_col=0)
-        adata_RNA.obs["ground_truth"] = anno_df.loc[adata_RNA.obs_names, gt_col].astype(str)
-        n_clusters = adata_RNA.obs["ground_truth"].nunique()
+        gt_values = anno_df[gt_col] if isinstance(anno_df[gt_col], pd.Series) else anno_df[gt_col].iloc[:, 0]
+        adata_RNA.obs["ground_truth"] = gt_values.values
+        n_clusters = int(adata_RNA.obs["ground_truth"].dropna().nunique())
 
         RNA_data, ADT_data, adata_RNA, _ = preprocess_modality(adata_RNA, adata_omics2, dataset_name)
-        cell_positions = adata_RNA.obsm["spatial"]
+        cell_positions = np.asarray(adata_RNA.obsm["spatial"])
         graph_data = build_dual_graph(RNA_data, ADT_data, cell_positions, device=device, num_neighbors=15)
         spatial_adj_norm = compute_spatial_adj_norm(graph_data.dist_edge_index, len(RNA_data), device=device)
         y_true = adata_RNA.obs["ground_truth"].astype(str)
